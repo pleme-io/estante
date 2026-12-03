@@ -9,108 +9,52 @@ on:
       - main
   workflow_dispatch:
 
-defaults:
-  run:
-    # estante's workspace.dependencies points at `../frost/crates/frost-lisp`
-    # via a local path dep, so the CI runner needs `estante/` and
-    # `frost/` as sibling directories. All step commands run from
-    # estante/ so the workspace Cargo.toml resolves frost-lisp correctly.
-    working-directory: estante
-
 jobs:
-  test:
-    name: cargo test + clippy + fmt (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # The linux leg routes on visibility; macOS stays metered because
-        # Camelot is linux-only and this suite genuinely exercises the darwin
-        # path. A matrix-supplied runner is invisible to a sweep for
-        # `runs-on: ubuntu-*`, which is why this kept billing after the fleet
-        # was routed — recorded so the next sweep looks for both shapes.
-        os:
-          # runner-policy: allow darwin coverage — Camelot is linux-only and this
-          # suite genuinely exercises the macOS path.
-          - macos-15
-          - ${{ github.event.repository.private && 'camelot-builder-pleme-eks' || 'ubuntu-latest' }}
-    runs-on: ${{ matrix.os }}
+  check:
+    uses: pleme-io/substrate/.github/workflows/cargo-ci.yml@main
+    with:
+      fmt-check: true
+      build-targets: ".#default"
+      nix-tests-min-passed: '1'
+    secrets: inherit
+
+  clippy:
+    if: ${{ vars.PLEME_RUNNER_CARGO == 'on' }}
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout estante
-        uses: actions/checkout@v4
-        with:
-          path: estante
-
-      - name: Checkout frost (sibling for local path dep)
-        uses: actions/checkout@v4
-        with:
-          repository: pleme-io/frost
-          path: frost
-
-      # `cargo fmt --all` walks local path-based deps (including the
-      # sibling frost checkout), so scope explicitly to our two
-      # crates. `cargo clippy --workspace` is fine — it respects the
-      # workspace boundary defined in our Cargo.toml. clippy is kept
-      # informational (no -D warnings) per the fleet pattern; pedantic
-      # warnings are advisory, not gates, and gating CI on them
-      # produces churn without correctness value.
-      - name: cargo fmt --check
-        run: cargo fmt -p estante -p estante-types -- --check
-
+      - uses: actions/checkout@v4
       - name: cargo clippy (informational)
         run: cargo clippy --workspace --all-targets
         continue-on-error: true
 
-      - name: cargo test --workspace
-        run: cargo test --workspace -- --test-threads=1
+  resolve:
+    uses: pleme-io/substrate/.github/workflows/runner-resolve.yml@main
 
   dogfood:
-    name: dogfood — lock/attest/verify/doctor against examples/ (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        # The linux leg routes on visibility; macOS stays metered because
-        # Camelot is linux-only and this suite genuinely exercises the darwin
-        # path. A matrix-supplied runner is invisible to a sweep for
-        # `runs-on: ubuntu-*`, which is why this kept billing after the fleet
-        # was routed — recorded so the next sweep looks for both shapes.
-        os:
-          # runner-policy: allow darwin coverage — Camelot is linux-only and this
-          # suite genuinely exercises the macOS path.
-          - macos-15
-          - ${{ github.event.repository.private && 'camelot-builder-pleme-eks' || 'ubuntu-latest' }}
-    runs-on: ${{ matrix.os }}
-    needs: test
+    name: dogfood — lock/attest/verify/doctor against examples/
+    needs: [resolve, check]
+    runs-on: ${{ needs.resolve.outputs.runner }}
+    defaults:
+      run:
+        working-directory: examples/frostmourne-style/consumer
     steps:
-      - name: Checkout estante
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - name: nix build .#default
+        id: estante
+        uses: pleme-io/actions/nix-build@main
         with:
-          path: estante
-
-      - name: Checkout frost (sibling for local path dep)
-        uses: actions/checkout@v4
-        with:
-          repository: pleme-io/frost
-          path: frost
-
-      - name: cargo build --release
-        run: cargo build --release -p estante
-
+          flake-ref: .#default
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Put estante on PATH
+        working-directory: .
+        run: echo "${{ steps.estante.outputs.out-path }}/bin" >> "$GITHUB_PATH"
       - name: estante lock --emit-receipt (against examples/)
-        working-directory: estante/examples/frostmourne-style/consumer
-        run: ../../../target/release/estante lock --emit-receipt
-
+        run: estante lock --emit-receipt
       - name: estante attest --check (matches the receipt we just wrote)
-        working-directory: estante/examples/frostmourne-style/consumer
-        run: ../../../target/release/estante attest --check --json
-
+        run: estante attest --check --json
       - name: estante lock --check (lockfile reflects manifest)
-        working-directory: estante/examples/frostmourne-style/consumer
-        run: ../../../target/release/estante lock --check
-
+        run: estante lock --check
       - name: estante verify --strict (BLAKE3 tree matches lockfile)
-        working-directory: estante/examples/frostmourne-style/consumer
-        run: ../../../target/release/estante verify --strict --json
-
+        run: estante verify --strict --json
       - name: estante doctor (full health audit)
-        working-directory: estante/examples/frostmourne-style/consumer
-        run: ../../../target/release/estante doctor --json
+        run: estante doctor --json
